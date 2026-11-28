@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X / Twitter 轮播图展开 (画质与体积优化版)
 // @namespace    https://github.com/balh55y/x-twitter-carousel-expand
-// @version      6.7.3
+// @version      6.7.5
 // @description  展开、选择和排版 X 帖子图片；支持拼图复制、原图和视频下载，多文件打包 ZIP
 // @author       ChatGPT & DeepSeek
 // @match        https://x.com/*
@@ -42,7 +42,14 @@
 (() => {
     'use strict';
 
-    const VERSION = '6.7.3';
+    const VERSION = '6.7.5';
+
+    const EXPORT_LIMITS = {
+        MAX_PIXELS: 64000000,
+        MAX_EDGE: 32767,
+        WEBP_MAX_EDGE: 16383
+    };
+    const SCALE_MODES = ['1', 'auto', '0.75', '0.5', '0.25', 'max-w-3840', 'max-w-2560', 'max-1440', 'max-1080'];
 
     const BUTTON_CLASS = '__x_carousel_expand_v6__';
     const MEDIA_BUTTON_CLASS = '__x_media_download_v6__';
@@ -55,10 +62,14 @@
     const IMAGE_LAYOUTS = [
         { id: 'horizontal', label: '横向' },
         { id: 'vertical', label: '纵向' },
+        { id: 'vertical-fit', label: '等宽长图' },
         { id: 'grid-2', label: '两列' },
         { id: 'grid-3', label: '三列' },
+        { id: 'grid-4', label: '四列' },
+        { id: 'masonry', label: '瀑布流' },
         { id: 'justified', label: '智能排版' }
     ];
+    const SCALED_LAYOUTS = new Set(['justified', 'vertical-fit', 'masonry']);
     const WIDTH_MODES = [
         { id: 'standard', label: '标准', width: '600px' },
         { id: 'wide', label: '加宽', width: '960px' },
@@ -108,7 +119,7 @@
         return {
             format: ['image/jpeg', 'image/png', 'image/webp'].includes(format) ? format : 'image/jpeg',
             quality: Number.isFinite(quality) ? Math.min(1, Math.max(0.3, quality)) : 0.85,
-            scaleMode: ['1', '0.75', '0.5', '0.25', 'max-1440', 'max-1080'].includes(scaleMode) ? scaleMode : '1',
+            scaleMode: SCALE_MODES.includes(scaleMode) ? scaleMode : '1',
             layout: IMAGE_LAYOUTS.some(item => item.id === layout) ? layout : 'horizontal'
         };
     }
@@ -726,6 +737,13 @@
                 font-size: 13px !important;
             }
 
+            #${OVERLAY_ID} .x-size-info {
+                display: inline-flex !important;
+                align-items: center !important;
+                flex-wrap: wrap !important;
+                gap: 8px !important;
+            }
+
             #${OVERLAY_ID} .x-size-badge {
                 color: #596168 !important;
                 font-size: 12px !important;
@@ -735,6 +753,27 @@
 
             #${OVERLAY_ID} .x-size-badge.warning {
                 color: #805000 !important;
+            }
+
+            #${OVERLAY_ID} .x-auto-fit-button {
+                min-block-size: 30px !important;
+                padding: 3px 10px !important;
+                border: 1px solid #805000 !important;
+                border-radius: 5px !important;
+                background: #fff8eb !important;
+                color: #6b4200 !important;
+                font: 500 12px/1.4 system-ui, sans-serif !important;
+                white-space: nowrap !important;
+                cursor: pointer !important;
+            }
+
+            #${OVERLAY_ID} .x-auto-fit-button:hover {
+                background: #ffefd2 !important;
+            }
+
+            #${OVERLAY_ID} .x-auto-fit-button:disabled {
+                opacity: .5 !important;
+                cursor: default !important;
             }
 
             #${OVERLAY_ID} .x-expand-actions {
@@ -868,7 +907,7 @@
                     background: Canvas !important;
                     color: CanvasText !important;
                 }
-                #${OVERLAY_ID} :is(.x-select, .x-expand-actions > button, .x-copy-status) {
+                #${OVERLAY_ID} :is(.x-select, .x-expand-actions > button, .x-auto-fit-button, .x-copy-status) {
                     border-color: ButtonText !important;
                     background: ButtonFace !important;
                     color: ButtonText !important;
@@ -1569,16 +1608,21 @@
         return { sources, sizes };
     }
 
+    function medianValue(values) {
+        const sorted = [...values].sort((a, b) => a - b);
+        const middle = Math.floor(sorted.length / 2);
+        return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+    }
+
     function planJustifiedLayout(sizes) {
         if (sizes.length === 1) {
             return { ...sizes[0], placements: [{ x: 0, y: 0, ...sizes[0] }] };
         }
-        // Use the typical source width so one panorama cannot enlarge the whole collage.
-        const widths = sizes.map(size => size.width).sort((a, b) => a - b);
-        const middle = Math.floor(widths.length / 2);
-        const medianWidth = widths.length % 2 ? widths[middle] : (widths[middle - 1] + widths[middle]) / 2;
+        // Use typical source dimensions so panoramas cannot enlarge the collage and landscape photos are not upscaled 2x.
+        const medianWidth = medianValue(sizes.map(size => size.width));
+        const medianHeight = medianValue(sizes.map(size => size.height));
         const width = Math.max(1, Math.round(medianWidth * 2));
-        const targetHeight = width / 2;
+        const targetHeight = Math.max(1, Math.min(width / 2, medianHeight));
         const ratios = sizes.map(size => size.width / size.height);
         const costs = Array(sizes.length + 1).fill(Infinity);
         const breaks = [];
@@ -1614,6 +1658,41 @@
         return { width, height: y, placements };
     }
 
+    function planVerticalFitLayout(sizes) {
+        if (sizes.length === 1) {
+            return { ...sizes[0], placements: [{ x: 0, y: 0, ...sizes[0] }] };
+        }
+        const width = Math.max(1, Math.round(medianValue(sizes.map(size => size.width))));
+        let y = 0;
+        const placements = sizes.map(size => {
+            const height = width * (size.height / size.width);
+            const item = { x: 0, y, width, height };
+            y += height;
+            return item;
+        });
+        return { width, height: y, placements };
+    }
+
+    function planMasonryLayout(sizes) {
+        if (sizes.length === 1) {
+            return { ...sizes[0], placements: [{ x: 0, y: 0, ...sizes[0] }] };
+        }
+        const columns = Math.min(sizes.length <= 5 ? 2 : sizes.length <= 11 ? 3 : 4, sizes.length);
+        const colWidth = Math.max(1, Math.round(medianValue(sizes.map(size => size.width))));
+        const heights = Array(columns).fill(0);
+        const placements = sizes.map(size => {
+            let column = 0;
+            for (let i = 1; i < columns; i++) {
+                if (heights[i] < heights[column] - 1e-6) column = i;
+            }
+            const height = colWidth * (size.height / size.width);
+            const item = { x: column * colWidth, y: heights[column], width: colWidth, height };
+            heights[column] += height;
+            return item;
+        });
+        return { width: colWidth * columns, height: Math.max(...heights), placements };
+    }
+
     // 预览和导出共用同一组坐标，保留原图比例和帖子顺序。
     function planImageLayout(sizes, layout = 'horizontal') {
         if (!sizes.length) throw new Error('请至少选择 1 张图片');
@@ -1621,6 +1700,8 @@
             throw new Error('无法读取图片尺寸，请重新打开预览');
         }
         if (layout === 'justified') return planJustifiedLayout(sizes);
+        if (layout === 'vertical-fit') return planVerticalFitLayout(sizes);
+        if (layout === 'masonry') return planMasonryLayout(sizes);
         const placements = [];
         if (layout === 'horizontal' || layout === 'vertical') {
             let offset = 0;
@@ -1633,7 +1714,7 @@
             }
             return { width: layout === 'horizontal' ? offset : cross, height: layout === 'horizontal' ? cross : offset, placements };
         }
-        const columns = Math.min(layout === 'grid-3' ? 3 : 2, sizes.length);
+        const columns = Math.min(layout === 'grid-4' ? 4 : layout === 'grid-3' ? 3 : 2, sizes.length);
         const cellWidth = Math.max(...sizes.map(size => size.width));
         let y = 0;
         for (let start = 0; start < sizes.length; start += columns) {
@@ -1648,8 +1729,35 @@
         return { width: cellWidth * columns, height: y, placements };
     }
 
-    function scaleImageLayout(plan, scaleMode = '1') {
-        const scale = scaleMode === 'max-1440' ? Math.min(1, 1440 / plan.height)
+    function getExportLimits(format) {
+        return {
+            maxEdge: format === 'image/webp' ? EXPORT_LIMITS.WEBP_MAX_EDGE : EXPORT_LIMITS.MAX_EDGE,
+            maxPixels: EXPORT_LIMITS.MAX_PIXELS
+        };
+    }
+
+    function getAutoFitScale(plan, format) {
+        const { maxEdge, maxPixels } = getExportLimits(format);
+        const edgeScale = maxEdge / Math.max(plan.width, plan.height);
+        const areaScale = Math.sqrt(maxPixels / (plan.width * plan.height));
+        let scale = Math.min(1, edgeScale, areaScale);
+        while (scale > 0) {
+            const width = Math.max(1, Math.round(plan.width * scale));
+            const height = Math.max(1, Math.round(plan.height * scale));
+            if (width <= maxEdge && height <= maxEdge && width * height <= maxPixels) break;
+            const over = Math.max(width / maxEdge, height / maxEdge, Math.sqrt((width * height) / maxPixels));
+            const nextScale = Math.min(scale * 0.9999, (scale / over) * 0.99999);
+            if (!(nextScale < scale)) break;
+            scale = nextScale;
+        }
+        return scale;
+    }
+
+    function scaleImageLayout(plan, scaleMode = '1', format = 'image/jpeg') {
+        const scale = scaleMode === 'auto' ? getAutoFitScale(plan, format)
+            : scaleMode === 'max-w-3840' ? Math.min(1, 3840 / plan.width)
+            : scaleMode === 'max-w-2560' ? Math.min(1, 2560 / plan.width)
+            : scaleMode === 'max-1440' ? Math.min(1, 1440 / plan.height)
             : scaleMode === 'max-1080' ? Math.min(1, 1080 / plan.height)
             : Number.parseFloat(scaleMode) || 1;
         return {
@@ -1666,11 +1774,11 @@
 
     function getExportSizeError(plan, format) {
         // Chromium can encode an oversized WebP without reporting that it cropped the image.
-        if (format === 'image/webp' && (plan.width > 16383 || plan.height > 16383)) {
-            return `WebP 图片尺寸为 ${plan.width}×${plan.height}，单边上限 16383 px。请降低尺寸或改用 JPEG/PNG`;
+        if (format === 'image/webp' && (plan.width > EXPORT_LIMITS.WEBP_MAX_EDGE || plan.height > EXPORT_LIMITS.WEBP_MAX_EDGE)) {
+            return `WebP 图片尺寸为 ${plan.width}×${plan.height}，单边上限 ${EXPORT_LIMITS.WEBP_MAX_EDGE} px。请改选「自动适配上限」、降低尺寸或改用 JPEG/PNG`;
         }
-        if (plan.width > 32767 || plan.height > 32767 || plan.width * plan.height > 64000000) {
-            return `图片尺寸为 ${plan.width}×${plan.height}，请减少选择或降低尺寸`;
+        if (plan.width > EXPORT_LIMITS.MAX_EDGE || plan.height > EXPORT_LIMITS.MAX_EDGE || plan.width * plan.height > EXPORT_LIMITS.MAX_PIXELS) {
+            return `图片尺寸为 ${plan.width}×${plan.height}，请改选「自动适配上限」、减少选择或降低尺寸`;
         }
         return '';
     }
@@ -1686,7 +1794,7 @@
         const { sources, sizes } = await loadAllImages(urls, onProgress, imageCache);
         let canvas;
         try {
-            const plan = scaleImageLayout(planImageLayout(sizes, layout), scaleMode);
+            const plan = scaleImageLayout(planImageLayout(sizes, layout), scaleMode, format);
             const sizeError = getExportSizeError(plan, format);
             if (sizeError) throw new Error(sizeError);
             canvas = document.createElement('canvas');
@@ -1694,7 +1802,7 @@
             canvas.height = plan.height;
             const ctx = canvas.getContext('2d');
             if (!ctx) throw new Error('无法创建画布，请降低尺寸后重试');
-            ctx.imageSmoothingEnabled = layout === 'justified' || plan.scale < 1;
+            ctx.imageSmoothingEnabled = SCALED_LAYOUTS.has(layout) || plan.scale < 1;
             if (ctx.imageSmoothingEnabled) ctx.imageSmoothingQuality = 'high';
             if (format === 'image/jpeg') {
                 ctx.fillStyle = '#ffffff';
@@ -1994,7 +2102,8 @@
         qualityGroup.append(qualityName, qualitySlider, qualityLabel);
         settingsBox.append(qualityGroup);
         const scaleSelect = makeSelect('x-scale-select', '尺寸：', [
-            ['1', '100%（原图）'], ['0.75', '75%'], ['0.5', '50%'], ['0.25', '25%'],
+            ['1', '100%（原图）'], ['auto', '自动适配上限'], ['0.75', '75%'], ['0.5', '50%'], ['0.25', '25%'],
+            ['max-w-3840', '限宽 3840 px'], ['max-w-2560', '限宽 2560 px'],
             ['max-1440', '限高 1440 px'], ['max-1080', '限高 1080 px']
         ], stored.scaleMode);
 
@@ -2022,10 +2131,6 @@
         });
         layoutGroup.append(layoutLegend, layoutOptions);
         settingsBox.append(layoutGroup);
-        const sizeBadge = document.createElement('div');
-        sizeBadge.className = 'x-size-badge';
-        settingsBox.append(sizeBadge);
-
         function makeButton(text, className) {
             const button = document.createElement('button');
             button.type = 'button';
@@ -2033,6 +2138,14 @@
             button.className = className;
             return button;
         }
+        const sizeInfo = document.createElement('div');
+        sizeInfo.className = 'x-size-info';
+        const sizeBadge = document.createElement('div');
+        sizeBadge.className = 'x-size-badge';
+        const autoFitButton = makeButton('一键适配上限', 'x-auto-fit-button');
+        autoFitButton.hidden = true;
+        sizeInfo.append(sizeBadge, autoFitButton);
+        settingsBox.append(sizeInfo);
         const actions = document.createElement('div');
         actions.className = 'x-expand-actions';
         const copyButton = makeButton('复制所选', 'x-copy-button');
@@ -2159,7 +2272,7 @@
             const busy = Boolean(status._exporting);
             copyButton.disabled = downloadButton.disabled = originalsButton.disabled = busy || !selected.size;
             selectionGroup.disabled = layoutGroup.disabled = busy;
-            fmtSelect.disabled = scaleSelect.disabled = busy;
+            fmtSelect.disabled = scaleSelect.disabled = autoFitButton.disabled = busy;
             qualitySlider.disabled = busy || fmtSelect.value === 'image/png';
             selectAll.disabled = busy || selected.size === images.length;
             clearAll.disabled = busy || !selected.size;
@@ -2179,7 +2292,7 @@
         function render() {
             if (!overlay.isConnected) return;
             const options = getCurrentOptions();
-            scaleSelect.options[0].textContent = options.layout === 'justified' ? '100%（排版尺寸）' : '100%（原图）';
+            scaleSelect.options[0].textContent = SCALED_LAYOUTS.has(options.layout) ? '100%（排版尺寸）' : '100%（原图）';
             const indexes = images.map((_, index) => index).filter(index => selected.has(index));
             summary.textContent = `已选 ${indexes.length} / ${images.length} 张`;
             qualityLabel.textContent = options.format === 'image/png' ? '无损' : `${Math.round(options.quality * 100)}%`;
@@ -2201,7 +2314,13 @@
             });
             if (active?.classList.contains('x-preview-item') && active.isConnected) active.focus({ preventScroll: true });
             updateControls();
-            if (!indexes.length) { sizeBadge.textContent = '未选择图片'; stage.style.width = stage.style.height = '0px'; return; }
+            if (!indexes.length) {
+                sizeBadge.textContent = '未选择图片';
+                sizeBadge.className = 'x-size-badge';
+                autoFitButton.hidden = true;
+                stage.style.width = stage.style.height = '0px';
+                return;
+            }
             const sizes = indexes.map(index => ({ width: entries[index].img.naturalWidth || 1000, height: entries[index].img.naturalHeight || 1000 }));
             const plan = planImageLayout(sizes, options.layout);
             const usableWidth = Math.max(1, viewport.clientWidth - (innerWidth < 720 ? 24 : 48));
@@ -2217,15 +2336,21 @@
                 style.width = `${item.width * scale}px`; style.height = `${item.height * scale}px`;
             });
             if (indexes.some(index => !entries[index].img.naturalWidth)) {
-                sizeBadge.textContent = '正在读取已选图片尺寸'; return;
+                sizeBadge.textContent = '正在读取已选图片尺寸';
+                sizeBadge.className = 'x-size-badge';
+                autoFitButton.hidden = true;
+                return;
             }
-            const output = scaleImageLayout(plan, options.scaleMode);
+            const output = scaleImageLayout(plan, options.scaleMode, options.format);
             const factor = options.format === 'image/png' ? 1.35 : options.format === 'image/webp'
                 ? 0.03 + 0.22 * Math.pow(options.quality, 2.5) : 0.04 + 0.30 * Math.pow(options.quality, 2.4);
             const bytes = output.width * output.height * factor;
-            sizeBadge.textContent = `预估约 ${formatBytes(bytes)} · ${output.width}×${output.height}`;
+            const autoNote = options.scaleMode === 'auto' && output.scale < 1
+                ? `（已自动缩放至 ${Math.max(1, Math.round(output.scale * 100))}%）` : '';
+            sizeBadge.textContent = `预估约 ${formatBytes(bytes)} · ${output.width}×${output.height}${autoNote}`;
             sizeBadge.className = 'x-size-badge';
             const sizeError = getExportSizeError(output, options.format);
+            autoFitButton.hidden = !sizeError || options.scaleMode === 'auto';
             if (sizeError) {
                 sizeBadge.textContent = sizeError;
                 sizeBadge.classList.add('warning');
@@ -2240,6 +2365,12 @@
         for (const control of [fmtSelect, qualitySlider, scaleSelect, ...layoutInputs]) {
             control.addEventListener(control === qualitySlider ? 'input' : 'change', () => { saveStoredSettings(getCurrentOptions()); render(); });
         }
+        autoFitButton.addEventListener('click', () => {
+            if (status._exporting) return;
+            scaleSelect.value = 'auto';
+            saveStoredSettings(getCurrentOptions());
+            render();
+        });
         copyButton.addEventListener('click', () => handleCopy(selectedImageUrls(images, selected), copyButton, status, getCurrentOptions, imageCache));
         downloadButton.addEventListener('click', () => handleDownload(selectedImageUrls(images, selected), downloadButton, status, getCurrentOptions, imageCache));
         originalsButton.addEventListener('click', () => handleOriginalDownload(selectedImageUrls(images, selected), originalsButton, status, imageCache, getPostIdentity(tweet)));

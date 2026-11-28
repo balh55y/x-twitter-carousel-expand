@@ -178,7 +178,7 @@ test('20 photos use seven rows in a three-column grid and preserve order', async
 
 test('single selection yields the same dimensions in all layouts', () => {
     const { api } = harness();
-    for (const layout of ['horizontal','vertical','grid-2','grid-3','justified']) {
+    for (const layout of ['horizontal','vertical','vertical-fit','grid-2','grid-3','grid-4','masonry','justified']) {
         const plan = api.planImageLayout([{width:800,height:600}],layout);
         assert.deepEqual([plan.width,plan.height],[800,600]);
     }
@@ -304,8 +304,8 @@ function checkJustifiedLayout(api, sizes) {
         bottom = row[0].y + row[0].height;
     }
     assert.ok(Math.abs(bottom - plan.height) < 1e-8);
-    for (const scale of ['1', '0.75', '0.5', '0.25', 'max-1080', 'max-1440']) {
-        const output = api.scaleImageLayout(plan, scale);
+    for (const scale of ['1', 'auto', '0.75', '0.5', '0.25', 'max-w-3840', 'max-w-2560', 'max-1080', 'max-1440']) {
+        const output = api.scaleImageLayout(plan, scale, 'image/webp');
         let offset = 0;
         let y = 0;
         for (const row of rows) {
@@ -533,4 +533,167 @@ test('encoding failure does not discard sources needed for a second attempt', as
     assert.equal(state.requests,2);
     assert.equal(state.active,0);
     cache.dispose();
+});
+
+test('auto scale fits oversized layouts cleanly within WebP and JPEG/PNG limits', () => {
+    const { api } = harness();
+    const oversized = { width: 8192, height: 35490, placements: [{ x: 0, y: 0, width: 8192, height: 35490 }] };
+
+    const webp = api.scaleImageLayout(oversized, 'auto', 'image/webp');
+    assert.equal(api.getExportSizeError(webp, 'image/webp'), '');
+    assert.ok(webp.width <= 16383 && webp.height <= 16383 && webp.width * webp.height <= 64000000);
+    assert.deepEqual([webp.width, webp.height], [3782, 16383]);
+
+    for (const format of ['image/jpeg', 'image/png']) {
+        const fitted = api.scaleImageLayout(oversized, 'auto', format);
+        assert.equal(api.getExportSizeError(fitted, format), '');
+        assert.ok(fitted.width <= 32767 && fitted.height <= 32767 && fitted.width * fitted.height <= 64000000);
+    }
+
+    for (const edgeCase of [
+        { width: 8001, height: 8001 },
+        { width: 40000, height: 10 },
+        { width: 10, height: 40000 },
+        { width: 10000, height: 10000 }
+    ]) {
+        const plan = { ...edgeCase, placements: [{ x: 0, y: 0, ...edgeCase }] };
+        for (const format of ['image/webp', 'image/jpeg', 'image/png']) {
+            const fitted = api.scaleImageLayout(plan, 'auto', format);
+            assert.equal(api.getExportSizeError(fitted, format), '');
+        }
+    }
+
+    const normal = { width: 2400, height: 1800, placements: [{ x: 0, y: 0, width: 2400, height: 1800 }] };
+    const unchanged = api.scaleImageLayout(normal, 'auto', 'image/webp');
+    assert.equal(unchanged.scale, 1);
+    assert.deepEqual([unchanged.width, unchanged.height], [2400, 1800]);
+});
+
+test('width cap options limit composed width without upscaling smaller collages', () => {
+    const { api } = harness();
+    const wide = { width: 8192, height: 35490, placements: [{ x: 0, y: 0, width: 8192, height: 35490 }] };
+    assert.deepEqual([api.scaleImageLayout(wide, 'max-w-3840').width, api.scaleImageLayout(wide, 'max-w-3840').height], [3840, 16636]);
+    assert.deepEqual([api.scaleImageLayout(wide, 'max-w-2560').width, api.scaleImageLayout(wide, 'max-w-2560').height], [2560, 11091]);
+
+    const narrow = { width: 1600, height: 2400, placements: [{ x: 0, y: 0, width: 1600, height: 2400 }] };
+    assert.deepEqual([api.scaleImageLayout(narrow, 'max-w-2560').width, api.scaleImageLayout(narrow, 'max-w-2560').height], [1600, 2400]);
+});
+
+test('new scale modes persist in settings and export oversized collages cleanly', async () => {
+    const { api, state } = harness({ dimensions: { a: { width: 8192, height: 35490 } } });
+    for (const mode of ['auto', 'max-w-3840', 'max-w-2560']) {
+        api.saveStoredSettings({ scaleMode: mode });
+        assert.equal(api.getStoredSettings().scaleMode, mode);
+    }
+
+    const webp = await api.combineImages(['a'], { format: 'image/webp', quality: 0.85, scaleMode: 'auto', layout: 'vertical' });
+    assert.deepEqual([webp.width, webp.height], [3782, 16383]);
+    const png = await api.combineImages(['a'], { format: 'image/png', quality: 0.85, scaleMode: 'auto', layout: 'vertical' });
+    assert.ok(png.width <= 32767 && png.height <= 32767 && png.width * png.height <= 64000000);
+    assert.equal(state.active, 0);
+});
+
+test('smart layout avoids upscaling landscape photos onto single-image rows', () => {
+    const { api } = harness();
+    const four16x9 = Array.from({ length: 4 }, () => ({ width: 4096, height: 2304 }));
+    const plan4 = api.planImageLayout(four16x9, 'justified');
+    assert.deepEqual([plan4.width, plan4.height], [8192, 4608]);
+    assert.equal(api.getExportSizeError(plan4, 'image/webp'), '');
+
+    const eight16x9 = Array.from({ length: 8 }, () => ({ width: 4096, height: 2304 }));
+    const plan8 = api.planImageLayout(eight16x9, 'justified');
+    assert.deepEqual([plan8.width, plan8.height], [8192, 9216]);
+    assert.ok(plan8.placements.every(item => item.width <= 4096 && item.height <= 2304));
+});
+
+test('vertical-fit unifies width using median source width and tiles seamlessly', () => {
+    const { api } = harness();
+    const sizes = [{ width: 1200, height: 1800 }, { width: 1200, height: 900 }, { width: 4096, height: 2048 }];
+    const plan = api.planImageLayout(sizes, 'vertical-fit');
+    assert.deepEqual([plan.width, plan.height], [1200, 3300]);
+    assert.deepEqual(JSON.parse(JSON.stringify(plan.placements)), [
+        { x: 0, y: 0, width: 1200, height: 1800 },
+        { x: 0, y: 1800, width: 1200, height: 900 },
+        { x: 0, y: 2700, width: 1200, height: 600 }
+    ]);
+    for (const scale of ['1', 'auto', '0.75', '0.5', 'max-w-2560', 'max-1080']) {
+        const output = api.scaleImageLayout(plan, scale, 'image/webp');
+        let y = 0;
+        for (const tile of output.placements) {
+            assert.equal(tile.x, 0);
+            assert.equal(tile.width, output.width);
+            assert.equal(tile.y, y);
+            assert.ok(tile.height > 0);
+            y += tile.height;
+        }
+        assert.equal(y, output.height);
+    }
+});
+
+test('four-column grid fills five full rows for 20 photos and preserves order', async () => {
+    const { api, state } = harness();
+    const result = await api.combineImages(Array.from({ length: 20 }, (_, i) => String(i)), { ...options, scaleMode: '1', layout: 'grid-4' });
+    assert.deepEqual([result.width, result.height], [12, 20]);
+    assert.equal(state.draws.length, 20);
+    assert.deepEqual(state.draws[19], [9, 16, 3, 4]);
+    assert.equal(state.active, 0);
+});
+
+test('masonry balances columns by shortest height, scales seamlessly and persists', async () => {
+    const { api, state } = harness({
+        dimensions: {
+            a: { width: 1000, height: 2000 },
+            b: { width: 1000, height: 800 },
+            c: { width: 1000, height: 800 },
+            d: { width: 1000, height: 1000 }
+        }
+    });
+    const sizes = [
+        { width: 1000, height: 2000 },
+        { width: 1000, height: 800 },
+        { width: 1000, height: 800 },
+        { width: 1000, height: 1000 }
+    ];
+    const plan = api.planImageLayout(sizes, 'masonry');
+    assert.deepEqual([plan.width, plan.height], [2000, 2600]);
+    assert.deepEqual(JSON.parse(JSON.stringify(plan.placements)), [
+        { x: 0, y: 0, width: 1000, height: 2000 },
+        { x: 1000, y: 0, width: 1000, height: 800 },
+        { x: 1000, y: 800, width: 1000, height: 800 },
+        { x: 1000, y: 1600, width: 1000, height: 1000 }
+    ]);
+
+    for (const [count, expectedCols] of [[2, 2], [5, 2], [6, 3], [11, 3], [12, 4], [20, 4]]) {
+        const batch = Array.from({ length: count }, (_, i) => ({ width: 800 + (i % 3) * 200, height: 600 + (i * 251) % 1200 }));
+        const multi = api.planImageLayout(batch, 'masonry');
+        const colXs = new Set(multi.placements.map(item => item.x));
+        assert.equal(colXs.size, expectedCols);
+        for (const scale of ['1', 'auto', '0.5', 'max-w-2560']) {
+            const output = api.scaleImageLayout(multi, scale, 'image/webp');
+            const byCol = new Map();
+            for (const tile of output.placements) {
+                assert.ok(tile.width > 0 && tile.height > 0);
+                if (!byCol.has(tile.x)) byCol.set(tile.x, []);
+                byCol.get(tile.x).push(tile);
+            }
+            for (const columnTiles of byCol.values()) {
+                let y = 0;
+                for (const tile of columnTiles) {
+                    assert.equal(tile.y, y);
+                    y += tile.height;
+                }
+                assert.ok(y <= output.height);
+            }
+        }
+    }
+
+    const exported = await api.combineImages(['a', 'b', 'c', 'd'], { format: 'image/webp', quality: 0.85, scaleMode: '0.5', layout: 'masonry' });
+    assert.deepEqual([exported.width, exported.height], [1000, 1300]);
+    assert.deepEqual(state.draws, [[0, 0, 500, 1000], [500, 0, 500, 400], [500, 400, 500, 400], [500, 800, 500, 500]]);
+    assert.equal(state.active, 0);
+
+    for (const layout of ['vertical-fit', 'grid-4', 'masonry']) {
+        api.saveStoredSettings({ layout });
+        assert.equal(api.getStoredSettings().layout, layout);
+    }
 });
