@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../x-twitter-carousel-expand.user.js', impo
 const marker = '    // ==========================================================\n    // 初始化执行';
 assert.ok(source.includes(marker), 'Initialization marker missing');
 const testSource = source.slice(0, source.indexOf(marker)) +
-    'globalThis.api = { createImageCache, combineImages, planImageLayout, scaleImageLayout, getExportSizeError, selectedImageUrls, getStoredSettings, saveStoredSettings, copyToClipboard, yieldToMain };})();';
+    'globalThis.api = { createImageCache, combineImages, planImageLayout, scaleImageLayout, getExportSizeError, selectedImageUrls, getStoredSettings, saveStoredSettings, copyToClipboard, yieldToMain, resolveContentWidthState, initLayoutControls };})();';
 
 function harness({ failAt = -1, encodeFailure = false, deniedStorage = false, scheduler, dimensions = {}, drawFailure = false, encodedDimensions, encodedDecodeFailure = false } = {}) {
     const state = { closed: [], draws: [], canvas: null, requests: 0, urls: [], decoded: 0, active: 0, maxActive: 0 };
@@ -696,4 +696,141 @@ test('masonry balances columns by shortest height, scales seamlessly and persist
         api.saveStoredSettings({ layout });
         assert.equal(api.getStoredSettings().layout, layout);
     }
+});
+
+function createLayoutDomHarness(initialStorage = {}) {
+    const values = new Map(Object.entries(initialStorage));
+    const cssVars = new Map();
+    const byId = new Map();
+
+    function makeNode(tagName) {
+        const listeners = new Map();
+        const attrs = new Map();
+        const children = [];
+        const node = {
+            tagName: tagName.toUpperCase(),
+            children,
+            dataset: {},
+            style: {
+                setProperty: (name, value) => cssVars.set(name, String(value)),
+                removeProperty: name => cssVars.delete(name),
+                getPropertyValue: name => cssVars.get(name) || ''
+            },
+            disabled: false,
+            value: '',
+            title: '',
+            textContent: '',
+            get id() { return attrs.get('id') || ''; },
+            set id(val) { attrs.set('id', String(val)); byId.set(String(val), node); },
+            get valueAsNumber() { return Number(node.value); },
+            setAttribute(name, value) { attrs.set(name, String(value)); },
+            getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+            appendChild(child) { children.push(child); return child; },
+            append(...items) { children.push(...items); },
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) listeners.set(type, []);
+                listeners.get(type).push(fn);
+            },
+            dispatchEvent(type) {
+                for (const fn of listeners.get(type) || []) fn({ type, target: node });
+            }
+        };
+        return node;
+    }
+
+    const docElement = makeNode('html');
+    const body = makeNode('body');
+    const context = {
+        console, Map, Set, Number, String, Math,
+        MutationObserver: class { observe() {} },
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+        getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+        document: {
+            documentElement: docElement,
+            body,
+            getElementById: id => byId.get(id) || null,
+            createElement: tag => makeNode(tag)
+        }
+    };
+    Object.defineProperty(context, 'localStorage', {
+        get: () => ({
+            getItem: key => values.get(key) ?? null,
+            setItem: (key, value) => values.set(key, String(value))
+        })
+    });
+
+    vm.createContext(context);
+    vm.runInContext(testSource, context);
+    return { api: context.api, values, cssVars, body };
+}
+
+test('resolveContentWidthState supports presets, clamped custom pixel widths and fallback', () => {
+    const { api } = harness();
+    assert.deepEqual(JSON.parse(JSON.stringify(api.resolveContentWidthState('standard'))), {
+        mode: 'standard', presetId: 'standard', width: '600px', sliderValue: 600, displayLabel: '600px', storageValue: 'standard'
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(api.resolveContentWidthState('full'))), {
+        mode: 'full', presetId: 'full', width: '100%', sliderValue: 2000, displayLabel: '全宽', storageValue: 'full'
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(api.resolveContentWidthState('1280px'))), {
+        mode: 'custom', presetId: '', width: '1280px', sliderValue: 1280, displayLabel: '1280px', storageValue: '1280px'
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(api.resolveContentWidthState('960px'))), {
+        mode: 'wide', presetId: 'wide', width: '960px', sliderValue: 960, displayLabel: '960px', storageValue: 'wide'
+    });
+    assert.equal(api.resolveContentWidthState('200px').width, '480px');
+    assert.equal(api.resolveContentWidthState('3200px').width, '2000px');
+    assert.equal(api.resolveContentWidthState('not-a-width').mode, 'wide');
+});
+
+test('layout controls combine preset buttons with custom width slider and persist selection', () => {
+    const { api, values, cssVars, body } = createLayoutDomHarness({
+        __x_carousel_content_width_v6__: '1240px',
+        __x_carousel_content_position_v6__: '30'
+    });
+    let layoutCalls = 0;
+    api.initLayoutControls(() => { layoutCalls++; });
+
+    const controls = body.children[0];
+    const [posRow, widthRow, presetGroup] = controls.children;
+    const posSlider = posRow.children[1];
+    const widthSlider = widthRow.children[1];
+    const widthValue = widthRow.children[2];
+    const [stdBtn, wideBtn, fullBtn] = presetGroup.children;
+
+    assert.equal(cssVars.get('--x-carousel-content-width'), '1240px');
+    assert.equal(cssVars.get('--x-carousel-content-position'), '0.3');
+    assert.equal(widthSlider.value, '1240');
+    assert.equal(widthValue.textContent, '1240px');
+    assert.equal(posSlider.disabled, false);
+    assert.equal(stdBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(wideBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(fullBtn.getAttribute('aria-pressed'), 'false');
+
+    // Switch to full width preset: disables position slider and persists immediately.
+    fullBtn.dispatchEvent('click');
+    assert.equal(cssVars.get('--x-carousel-content-width'), '100%');
+    assert.equal(widthValue.textContent, '全宽');
+    assert.equal(posSlider.disabled, true);
+    assert.equal(fullBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(values.get('__x_carousel_content_width_v6__'), 'full');
+
+    // Dragging the width slider from full mode switches to custom px and re-enables position slider.
+    widthSlider.value = '1420';
+    widthSlider.dispatchEvent('input');
+    assert.equal(cssVars.get('--x-carousel-content-width'), '1420px');
+    assert.equal(widthValue.textContent, '1420px');
+    assert.equal(posSlider.disabled, false);
+    assert.equal(fullBtn.getAttribute('aria-pressed'), 'false');
+
+    widthSlider.dispatchEvent('change');
+    assert.equal(values.get('__x_carousel_content_width_v6__'), '1420px');
+
+    // Sliding to an exact preset width highlights that preset and normalizes storage.
+    widthSlider.value = '600';
+    widthSlider.dispatchEvent('input');
+    widthSlider.dispatchEvent('change');
+    assert.equal(stdBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(values.get('__x_carousel_content_width_v6__'), 'standard');
+    assert.ok(layoutCalls >= 5);
 });

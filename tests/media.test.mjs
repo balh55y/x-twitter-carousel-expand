@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../x-twitter-carousel-expand.user.js', impo
 const marker = '    // ==========================================================\n    // 初始化执行';
 assert.ok(source.includes(marker), 'Initialization marker missing');
 const testSource = source.slice(0, source.indexOf(marker)) +
-    'globalThis.api = { findActionRow,getImages,normalizeImageUrl,safeMediaUrl,mediaFromTweetData,readTweetMedia,collectDomMedia,getPostMedia,getPostIdentity,mediaFilename,buildMediaZip,prepareMediaDownload,fetchTweetMedia,createImageCache,combineImages, planImageLayout, scaleImageLayout, getExportSizeError, selectedImageUrls, getStoredSettings, saveStoredSettings, copyToClipboard, yieldToMain };})();';
+    'globalThis.api = { findMoreButton,findActionRow,getImages,normalizeImageUrl,safeMediaUrl,mediaFromTweetData,readTweetMedia,collectDomMedia,getPostMedia,getPostIdentity,mediaFilename,buildMediaZip,prepareMediaDownload,fetchTweetMedia,createImageCache,combineImages, planImageLayout, scaleImageLayout, getExportSizeError, selectedImageUrls, getStoredSettings, saveStoredSettings, copyToClipboard, yieldToMain };})();';
 
 function harness({ failAt = -1, encodeFailure = false, deniedStorage = false, scheduler, dimensions = {}, drawFailure = false, encodedDimensions, encodedDecodeFailure = false } = {}) {
     const state = { closed: [], draws: [], canvas: null, requests: 0, urls: [], decoded: 0, active: 0, maxActive: 0 };
@@ -261,4 +261,33 @@ test('isolated page-property access falls back to the read-only media API',async
     tweet={querySelectorAll(selector){return selector.startsWith('[data-testid="videoPlayer"]')?[player]:[];}};
     Object.defineProperty(tweet,'__reactFiber$blocked',{enumerable:true,get(){throw new Error('isolated');}});
     const media=await api.getPostMedia(tweet,identity);assert.equal(media[0].url,'https://video.twimg.com/fallback.mp4');
+});
+
+test('finds action row and images in new X article layout without data-testid attributes',()=>{
+    const {api}=harness();
+    let article;
+    const moreBtn={tagName:'BUTTON',parentElement:null,closest(sel){return sel==='article'?article:null;},matches(){return false;},querySelector(){return null;}};
+    const grokBtn={tagName:'BUTTON',closest(){return null;}};
+    const grokSpan={tagName:'SPAN',parentElement:null,children:[grokBtn],contains:n=>n===grokBtn,matches:()=>false,querySelector:sel=>sel.includes('icon-logo-grok')?grokBtn:null};
+    const row={tagName:'DIV',parentElement:null,children:[grokSpan,moreBtn],contains:n=>n===moreBtn||n===grokSpan||n===grokBtn,matches:()=>false,querySelector:()=>null};
+    grokBtn.parentElement=grokSpan;
+    grokSpan.parentElement=row;
+    moreBtn.parentElement=row;
+    const img1={src:'https://pbs.twimg.com/media/NewLayoutA?format=jpg&name=large',closest(sel){return sel==='article'?article:null;}};
+    const img2={src:'https://pbs.twimg.com/media/NewLayoutB?format=png&name=small',closest(sel){return sel==='article'?article:null;}};
+    const quoted={src:'https://pbs.twimg.com/media/Quoted?format=jpg&name=large',closest(sel){if(sel==='article')return article;if(sel.includes('role="link"'))return {};return null;}};
+    article={
+        querySelector(sel){if(sel.includes('icon-logo-grok'))return grokBtn;return null;},
+        querySelectorAll(sel){if(sel.includes('pbs.twimg.com/media/'))return [img1,img2,quoted];return [];}
+    };
+    row.parentElement=article;
+    const foundMore=api.findMoreButton(article);
+    assert.equal(foundMore,moreBtn);
+    const action=api.findActionRow(foundMore);
+    assert.equal(action.row,row);
+    assert.equal(action.more,moreBtn);
+    assert.deepEqual(Array.from(api.getImages(article)),[
+        'https://pbs.twimg.com/media/NewLayoutA?format=jpg&name=orig',
+        'https://pbs.twimg.com/media/NewLayoutB?format=png&name=orig'
+    ]);
 });

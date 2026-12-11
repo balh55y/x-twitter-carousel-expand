@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X / Twitter 轮播图展开 (画质与体积优化版)
 // @namespace    https://github.com/balh55y/x-twitter-carousel-expand
-// @version      6.8.2
+// @version      6.8.3
 // @description  展开、选择和排版 X 帖子及博主照片页图片；支持懒加载、拼图复制、原图和视频下载，多文件打包 ZIP
 // @author       ChatGPT & DeepSeek
 // @match        https://x.com/*
@@ -42,7 +42,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '6.8.2';
+    const VERSION = '6.8.3';
 
     const EXPORT_LIMITS = {
         MAX_PIXELS: 64000000,
@@ -51,6 +51,8 @@
     };
     const SCALE_MODES = ['1', 'auto', '0.75', '0.5', '0.25', 'max-w-3840', 'max-w-2560', 'max-1440', 'max-1080'];
 
+    const TWEET_SELECTOR = 'article[data-testid="tweet"], main article';
+    const GROK_BUTTON_SELECTOR = 'button[aria-label="Grok 操作"], button:has(svg[data-icon="icon-logo-grok"])';
     const BUTTON_CLASS = '__x_carousel_expand_v6__';
     const MEDIA_BUTTON_CLASS = '__x_media_download_v6__';
     const PROFILE_BUTTON_ID = '__x_carousel_profile_media_v6__';
@@ -79,10 +81,13 @@
     ];
     const SCALED_LAYOUTS = new Set(['justified', 'vertical-fit', 'masonry']);
     const WIDTH_MODES = [
-        { id: 'standard', label: '标准', width: '600px' },
-        { id: 'wide', label: '加宽', width: '960px' },
-        { id: 'full', label: '全宽', width: '100%' }
+        { id: 'standard', label: '标准', width: '600px', px: 600 },
+        { id: 'wide', label: '加宽', width: '960px', px: 960 },
+        { id: 'full', label: '全宽', width: '100%', px: null }
     ];
+    const CUSTOM_WIDTH_MIN = 480;
+    const CUSTOM_WIDTH_MAX = 2000;
+    const CUSTOM_WIDTH_STEP = 10;
 
     // 本地持久化配置键名
     const STORAGE_KEYS = {
@@ -139,66 +144,160 @@
         if (IMAGE_LAYOUTS.some(item => item.id === settings.layout)) writeSetting(STORAGE_KEYS.LAYOUT, settings.layout);
     }
 
+    function resolveContentWidthState(rawValue) {
+        const text = typeof rawValue === 'string' ? rawValue.trim().toLowerCase() : '';
+        const preset = WIDTH_MODES.find(mode => mode.id === text);
+        if (preset) {
+            return {
+                mode: preset.id,
+                presetId: preset.id,
+                width: preset.width,
+                sliderValue: preset.px ?? CUSTOM_WIDTH_MAX,
+                displayLabel: preset.id === 'full' ? '全宽' : `${preset.px}px`,
+                storageValue: preset.id
+            };
+        }
+        const match = text.match(/^(\d{3,4})(?:px)?$/);
+        if (match) {
+            const rawPx = Number.parseInt(match[1], 10);
+            const px = Math.min(
+                CUSTOM_WIDTH_MAX,
+                Math.max(CUSTOM_WIDTH_MIN, Math.round(rawPx / CUSTOM_WIDTH_STEP) * CUSTOM_WIDTH_STEP)
+            );
+            const matchedPreset = WIDTH_MODES.find(mode => mode.px === px);
+            if (matchedPreset) {
+                return {
+                    mode: matchedPreset.id,
+                    presetId: matchedPreset.id,
+                    width: matchedPreset.width,
+                    sliderValue: px,
+                    displayLabel: `${px}px`,
+                    storageValue: matchedPreset.id
+                };
+            }
+            return {
+                mode: 'custom',
+                presetId: '',
+                width: `${px}px`,
+                sliderValue: px,
+                displayLabel: `${px}px`,
+                storageValue: `${px}px`
+            };
+        }
+        const fallback = WIDTH_MODES[1];
+        return {
+            mode: fallback.id,
+            presetId: fallback.id,
+            width: fallback.width,
+            sliderValue: fallback.px,
+            displayLabel: `${fallback.px}px`,
+            storageValue: fallback.id
+        };
+    }
+
     function initLayoutControls(onLayoutChange) {
         if (document.getElementById(LAYOUT_CONTROLS_ID)) return;
 
-        const storedMode = readSetting(STORAGE_KEYS.CONTENT_WIDTH);
-        let modeIndex = WIDTH_MODES.findIndex(mode => mode.id === storedMode);
-        if (modeIndex < 0) modeIndex = 1;
+        let widthState = resolveContentWidthState(readSetting(STORAGE_KEYS.CONTENT_WIDTH));
 
         const controls = document.createElement('div');
         controls.id = LAYOUT_CONTROLS_ID;
 
         const positionLabel = document.createElement('label');
-        positionLabel.textContent = '内容位置';
+        positionLabel.className = 'x-layout-slider-row';
+        const positionName = document.createElement('span');
+        positionName.textContent = '内容位置';
         const position = document.createElement('input');
         position.type = 'range';
         position.dir = 'ltr';
         position.min = '0';
         position.max = '100';
         position.step = '1';
-        position.value = readSetting(STORAGE_KEYS.CONTENT_POSITION) ?? '50';
-        positionLabel.appendChild(position);
+        const storedPos = Number.parseFloat(readSetting(STORAGE_KEYS.CONTENT_POSITION));
+        position.value = Number.isFinite(storedPos) ? String(Math.min(100, Math.max(0, Math.round(storedPos)))) : '50';
+        const positionValue = document.createElement('span');
+        positionValue.className = 'x-layout-value';
+        positionLabel.append(positionName, position, positionValue);
 
-        const button = document.createElement('button');
-        button.id = WIDTH_BUTTON_ID;
-        button.type = 'button';
+        const widthLabel = document.createElement('label');
+        widthLabel.className = 'x-layout-slider-row';
+        const widthName = document.createElement('span');
+        widthName.textContent = '内容宽度';
+        const widthSlider = document.createElement('input');
+        widthSlider.type = 'range';
+        widthSlider.dir = 'ltr';
+        widthSlider.min = String(CUSTOM_WIDTH_MIN);
+        widthSlider.max = String(CUSTOM_WIDTH_MAX);
+        widthSlider.step = String(CUSTOM_WIDTH_STEP);
+        widthSlider.value = String(widthState.sliderValue);
+        widthSlider.setAttribute('aria-label', '自定义内容宽度');
+        const widthValue = document.createElement('span');
+        widthValue.className = 'x-layout-value';
+        widthLabel.append(widthName, widthSlider, widthValue);
 
-        function applyMode() {
-            const mode = WIDTH_MODES[modeIndex];
-            const next = WIDTH_MODES[(modeIndex + 1) % WIDTH_MODES.length];
-            document.documentElement.style.setProperty('--x-carousel-content-width', mode.width);
-            button.dataset.mode = mode.id;
-            button.textContent = `宽度：${mode.label}`;
-            button.title = mode.id === 'full' ? '内容占满导航栏右侧的空间' : `内容宽度上限：${parseInt(mode.width, 10)} px`;
-            button.setAttribute('aria-label', `切换宽度：${mode.label}`);
-            button.setAttribute('aria-description', `下一个：${next.label}`);
-            position.disabled = mode.id === 'full';
+        const presets = document.createElement('div');
+        presets.id = WIDTH_BUTTON_ID;
+        presets.setAttribute('role', 'group');
+        presets.setAttribute('aria-label', '预设内容宽度');
+
+        const presetButtons = WIDTH_MODES.map(mode => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.mode = mode.id;
+            btn.textContent = mode.label;
+            btn.title = mode.id === 'full' ? '内容占满导航栏右侧的空间' : `内容宽度上限：${mode.px} px`;
+            btn.setAttribute('aria-pressed', 'false');
+            btn.addEventListener('click', () => {
+                applyWidth(resolveContentWidthState(mode.id));
+                writeSetting(STORAGE_KEYS.CONTENT_WIDTH, widthState.storageValue);
+            });
+            presets.appendChild(btn);
+            return btn;
+        });
+
+        function applyWidth(nextState) {
+            widthState = nextState;
+            document.documentElement.style.setProperty('--x-carousel-content-width', widthState.width);
+            controls.dataset.widthMode = widthState.mode;
+            widthSlider.value = String(widthState.sliderValue);
+            widthSlider.setAttribute('aria-valuetext', widthState.displayLabel);
+            widthValue.textContent = widthState.displayLabel;
+            widthLabel.title = widthState.mode === 'full'
+                ? '当前为全宽（100%），拖动滑条可切换为自定义像素宽度'
+                : `内容宽度上限：${widthState.displayLabel}`;
+            for (const btn of presetButtons) {
+                btn.setAttribute('aria-pressed', String(btn.dataset.mode === widthState.presetId));
+            }
+            position.disabled = widthState.mode === 'full';
             positionLabel.title = position.disabled ? '全宽时内容区没有移动空间' : '';
-            onLayoutChange();
+            onLayoutChange?.();
         }
 
         function applyPosition() {
-            const value = position.valueAsNumber;
+            const raw = Number.isFinite(position.valueAsNumber) ? position.valueAsNumber : Number(position.value);
+            const value = Number.isFinite(raw) ? Math.min(100, Math.max(0, Math.round(raw))) : 50;
             document.documentElement.style.setProperty('--x-carousel-content-position', value / 100);
             const landmarks = { 0: '最左', 50: '居中', 100: '最右' };
-            position.setAttribute('aria-valuetext', landmarks[value] ?? `${value}%`);
-            onLayoutChange();
+            const label = landmarks[value] ?? `${value}%`;
+            position.setAttribute('aria-valuetext', label);
+            positionValue.textContent = label;
+            onLayoutChange?.();
         }
 
-        button.addEventListener('click', () => {
-            modeIndex = (modeIndex + 1) % WIDTH_MODES.length;
-            applyMode();
-            writeSetting(STORAGE_KEYS.CONTENT_WIDTH, WIDTH_MODES[modeIndex].id);
+        widthSlider.addEventListener('input', () => {
+            applyWidth(resolveContentWidthState(`${widthSlider.value}px`));
+        });
+        widthSlider.addEventListener('change', () => {
+            writeSetting(STORAGE_KEYS.CONTENT_WIDTH, widthState.storageValue);
         });
         position.addEventListener('input', applyPosition);
         position.addEventListener('change', () => {
             writeSetting(STORAGE_KEYS.CONTENT_POSITION, position.value);
         });
 
-        applyMode();
+        applyWidth(widthState);
         applyPosition();
-        controls.append(positionLabel, button);
+        controls.append(positionLabel, widthLabel, presets);
         document.body.appendChild(controls);
         syncLayoutControlTheme(controls);
     }
@@ -260,9 +359,10 @@
         }
 
         function sync() {
-            const nextPrimary = document.querySelector('#react-root [data-testid="primaryColumn"]');
-            const sidebar = document.querySelector('#react-root [data-testid="sidebarColumn"]');
-            const form = sidebar?.querySelector('form[role="search"]');
+            const nextPrimary = document.querySelector('#react-root [data-testid="primaryColumn"]') || document.querySelector('main');
+            const sidebar = document.querySelector('#react-root [data-testid="sidebarColumn"]') ||
+                nextPrimary?.parentElement?.querySelector(':scope > aside');
+            const form = sidebar?.querySelector('form[role="search"], form:has([data-testid="SearchBox_Search_Input"]), form');
             if (nextPrimary !== primary) {
                 if (primary) resizeObserver.unobserve(primary);
                 primary = nextPrimary;
@@ -293,8 +393,11 @@
             for (let node = nextHost; node && node !== sidebar; node = node.parentElement) {
                 nextPath.push(node);
             }
-            const nextHeader = primary && form ? [...primary.querySelectorAll(':scope > div, :scope > div > div')]
-                .find(node => getComputedStyle(node).position === 'sticky') : null;
+            const nextHeader = primary && form
+                ? (primary.querySelector(':scope > div > header[data-page-header], :scope > header[data-page-header]') ||
+                    [...primary.querySelectorAll(':scope > div, :scope > div > div')]
+                        .find(node => getComputedStyle(node).position === 'sticky'))
+                : null;
 
             // 样式读取完成后，再集中更新布局标记。
             if (nextColumns !== columns) {
@@ -335,11 +438,11 @@
             }
         }
 
-        const layoutSelector = '[data-testid="primaryColumn"], [data-testid="sidebarColumn"], form[role="search"]';
+        const layoutSelector = '[data-testid="primaryColumn"], [data-testid="sidebarColumn"], main, aside, form[role="search"], [data-testid="SearchBox_Search_Input"]';
         new MutationObserver(mutations => {
             for (const mutation of mutations) {
                 const target = mutation.target;
-                if (target.closest?.(`article[data-testid="tweet"], #${OVERLAY_ID}, #${PROFILE_BUTTON_ID}, form[role="search"]`)) continue;
+                if (target.closest?.(`article[data-testid="tweet"], main article, #${OVERLAY_ID}, #${PROFILE_BUTTON_ID}, form[role="search"]`)) continue;
                 if (target === header?.parentElement ||
                     [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
                         node.nodeType === 1 && (node.matches(layoutSelector) || node.querySelector(layoutSelector)))) {
@@ -493,9 +596,82 @@
                     overflow: visible !important;
                 }
 
-                #react-root [data-x-carousel-search-header] {
+                #react-root [data-x-carousel-search-header],
+                [data-x-carousel-search-header] {
                     padding-inline-end: var(--x-carousel-search-inset, 0px) !important;
                     box-sizing: border-box !important;
+                }
+
+                /* 适配 X 新版前端（app-frame / main / aside） */
+                body > div:has(> div > div > main) {
+                    max-width: none !important;
+                    --x-main-column-width: var(--x-carousel-content-width, 960px) !important;
+                }
+
+                body > div > div:has(> div > main) {
+                    width: 100% !important;
+                    grid-template-columns: auto minmax(0, 1fr) !important;
+                    justify-content: stretch !important;
+                }
+
+                [data-x-carousel-columns]:has(> main) {
+                    display: flex !important;
+                    justify-content: flex-start !important;
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    max-width: none !important;
+                }
+
+                [data-x-carousel-columns] > main {
+                    flex: 1 1 0% !important;
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    max-width: var(--x-carousel-content-width, 960px) !important;
+                    box-sizing: border-box !important;
+                    --x-timeline-max-width: none !important;
+                    --x-carousel-content-space: max(0px, 100% - var(--x-carousel-content-width, 960px));
+                    --x-carousel-position: var(--x-carousel-content-position, .5);
+                    margin-left: calc(var(--x-carousel-content-space) * var(--x-carousel-position)) !important;
+                    margin-right: calc(var(--x-carousel-content-space) * (1 - var(--x-carousel-position))) !important;
+                }
+
+                [data-x-carousel-columns] > aside {
+                    display: none !important;
+                }
+
+                [data-x-carousel-columns] > aside:has([data-x-carousel-search-host]) {
+                    display: flex !important;
+                    position: fixed !important;
+                    top: 6px !important;
+                    right: 16px !important;
+                    bottom: auto !important;
+                    left: auto !important;
+                    width: clamp(200px, 22vw, 350px) !important;
+                    min-width: 0 !important;
+                    height: auto !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    z-index: 30 !important;
+                    overflow: visible !important;
+                }
+
+                [data-x-carousel-columns] > aside > :not([data-x-carousel-search-path]),
+                [data-x-carousel-columns] > aside [data-x-carousel-search-path]:not([data-x-carousel-search-host]) > :not([data-x-carousel-search-path]) {
+                    display: none !important;
+                }
+
+                [data-x-carousel-columns] > aside [data-x-carousel-search-path] {
+                    position: relative !important;
+                    inset: auto !important;
+                    width: 100% !important;
+                    min-width: 0 !important;
+                    max-width: none !important;
+                    height: auto !important;
+                    min-height: 0 !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    box-sizing: border-box !important;
+                    overflow: visible !important;
                 }
             }
 
@@ -511,15 +687,17 @@
                 --x-carousel-toolbar-text: #0f1419;
                 --x-carousel-toolbar-muted: #536471;
                 --x-carousel-toolbar-hover: #eff3f4;
+                --x-carousel-toolbar-active: #0f1419;
+                --x-carousel-toolbar-active-text: #fff;
                 --x-carousel-toolbar-focus: #0077c8;
                 display: none !important;
                 position: fixed !important;
                 right: 22px !important;
                 bottom: 148px !important;
                 z-index: 9999 !important;
-                width: 168px !important;
+                width: 224px !important;
                 grid-template-columns: minmax(0, 1fr) !important;
-                gap: 10px !important;
+                gap: 8px !important;
                 color: var(--x-carousel-toolbar-text) !important;
                 color-scheme: light;
                 font: 13px/1.4 system-ui, sans-serif !important;
@@ -532,6 +710,8 @@
                 --x-carousel-toolbar-text: #e7e9ea;
                 --x-carousel-toolbar-muted: #a1b0bb;
                 --x-carousel-toolbar-hover: #253341;
+                --x-carousel-toolbar-active: #eff3f4;
+                --x-carousel-toolbar-active-text: #0f1419;
                 --x-carousel-toolbar-focus: #1d9bf0;
                 color-scheme: dark;
             }
@@ -542,7 +722,7 @@
                 align-items: center !important;
                 box-sizing: border-box !important;
                 width: 100% !important;
-                min-height: 44px !important;
+                min-height: 42px !important;
                 padding: 0 12px !important;
                 border: 1px solid var(--x-carousel-toolbar-border) !important;
                 border-radius: 16px !important;
@@ -553,9 +733,21 @@
             }
 
             #${LAYOUT_CONTROLS_ID} > label {
-                gap: 8px !important;
+                gap: 6px !important;
                 color: var(--x-carousel-toolbar-muted) !important;
                 font-size: 12px !important;
+            }
+
+            #${LAYOUT_CONTROLS_ID} > label:has(input:disabled) {
+                opacity: .6 !important;
+            }
+
+            #${LAYOUT_CONTROLS_ID} .x-layout-value {
+                min-width: 44px !important;
+                text-align: right !important;
+                font-variant-numeric: tabular-nums !important;
+                color: var(--x-carousel-toolbar-text) !important;
+                font-weight: 600 !important;
             }
 
             #${LAYOUT_CONTROLS_ID} input[type="range"] {
@@ -572,13 +764,38 @@
             }
 
             #${WIDTH_BUTTON_ID} {
+                display: grid !important;
+                grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+                gap: 4px !important;
+                padding: 4px !important;
+            }
+
+            #${WIDTH_BUTTON_ID} > button {
+                appearance: none !important;
+                display: inline-flex !important;
+                align-items: center !important;
                 justify-content: center !important;
+                box-sizing: border-box !important;
+                width: 100% !important;
+                min-height: 32px !important;
+                padding: 0 6px !important;
+                border: 0 !important;
+                border-radius: 12px !important;
+                background: transparent !important;
+                color: var(--x-carousel-toolbar-muted) !important;
+                font: inherit !important;
                 font-weight: 600 !important;
                 cursor: pointer !important;
             }
 
-            #${WIDTH_BUTTON_ID}:hover {
+            #${WIDTH_BUTTON_ID} > button:hover {
                 background: var(--x-carousel-toolbar-hover) !important;
+                color: var(--x-carousel-toolbar-text) !important;
+            }
+
+            #${WIDTH_BUTTON_ID} > button[aria-pressed="true"] {
+                background: var(--x-carousel-toolbar-active) !important;
+                color: var(--x-carousel-toolbar-active-text) !important;
             }
 
             #${LAYOUT_CONTROLS_ID} :is(button, input):focus-visible {
@@ -587,7 +804,7 @@
             }
 
             @media (min-width: 1000px) {
-                body:has(#react-root [data-testid="primaryColumn"]):not(:has(#layers [aria-modal="true"])) #${LAYOUT_CONTROLS_ID} {
+                body:has(#react-root [data-testid="primaryColumn"], main):not(:has(#layers [aria-modal="true"], [role="dialog"][aria-modal="true"])) #${LAYOUT_CONTROLS_ID} {
                     display: grid !important;
                 }
             }
@@ -1976,11 +2193,12 @@
         const target = handle.toLowerCase();
         try {
             const doc = (typeof unsafeWindow !== 'undefined' && unsafeWindow?.document) || document;
-            const primary = doc.querySelector?.('#react-root [data-testid="primaryColumn"]');
+            const primary = doc.querySelector?.('#react-root [data-testid="primaryColumn"]') || doc.querySelector?.('main');
             if (!primary) return '';
             const seeds = [
                 primary.querySelector('[data-testid="UserName"]'),
-                primary.querySelector('a[href*="/status/"][href*="/photo/"]')
+                primary.querySelector('a[href*="/status/"][href*="/photo/"]'),
+                primary.querySelector('a[href$="/header_photo"], a[href$="/photo"]')
             ].filter(Boolean);
             for (const node of seeds) {
                 const key = Object.keys(node).find(name => name.startsWith('__reactFiber$'));
@@ -2050,7 +2268,7 @@
 
     function syncProfileDom(route) {
         if (!route) return 0;
-        const primary = document.querySelector?.('#react-root [data-testid="primaryColumn"]');
+        const primary = document.querySelector?.('#react-root [data-testid="primaryColumn"]') || document.querySelector?.('main');
         if (!primary) return 0;
         const bucket = profileMediaStore.getBucket(route);
         if (bucket && !bucket.userId) {
@@ -2149,7 +2367,8 @@
     }
 
     function isPostMedia(element, tweet) {
-        return element.closest('article[data-testid="tweet"]') === tweet &&
+        const owner = element.closest('article[data-testid="tweet"]') || element.closest('article');
+        return owner === tweet &&
             !element.closest('div[role="link"][tabindex="0"], [data-testid="card.wrapper"]');
     }
 
@@ -2170,7 +2389,13 @@
         const links = [...tweet.querySelectorAll('a[href*="/status/"]')].filter(link => isPostMedia(link, tweet));
         const link = links.find(item => item.querySelector('time')) || links[0];
         const match = link?.href.match(/^https:\/\/(?:x|twitter)\.com\/([^/]+)\/status\/(\d+)/);
-        return match ? { userId: match[1], postId: match[2] } : { userId: 'x', postId: 'media' };
+        if (match) return { userId: match[1], postId: match[2] };
+        const main = tweet.closest?.('main');
+        if (main && main.querySelector?.('article') === tweet && typeof location !== 'undefined') {
+            const urlMatch = location.href?.match(/^https:\/\/(?:x|twitter)\.com\/([^/]+)\/status\/(\d+)/);
+            if (urlMatch) return { userId: urlMatch[1], postId: urlMatch[2] };
+        }
+        return { userId: 'x', postId: 'media' };
     }
 
     function safeMediaUrl(src, type) {
@@ -2217,7 +2442,7 @@
         let node = tweet;
         // Use the page document when a userscript host isolates DOM expando properties.
         if (typeof unsafeWindow !== 'undefined') {
-            node = [...unsafeWindow.document.querySelectorAll('article[data-testid="tweet"]')]
+            node = [...unsafeWindow.document.querySelectorAll(TWEET_SELECTOR)]
                 .find(article => getPostIdentity(article).postId === postId) || tweet;
         }
         const key = Object.keys(node).find(name => name.startsWith('__reactFiber$'));
@@ -2413,7 +2638,7 @@
         const hasMedia = getImages(tweet).length || hasPostVideo(tweet);
         if (!hasMedia) { existing?.remove(); return; }
         if (existing) return;
-        const caret = tweet.querySelector('button[data-testid="caret"]');
+        const caret = findMoreButton(tweet);
         const action = caret && findActionRow(caret);
         const group = tweet.querySelector('[role="group"]');
         const parent = action?.row || group;
@@ -2526,9 +2751,30 @@
     // ==========================================================
     // 查找正确的 Action Row
     // ==========================================================
+    function findMoreButton(tweet) {
+        if (!tweet?.querySelector) return null;
+        const legacy = tweet.querySelector('button[data-testid="caret"]');
+        if (legacy) return legacy;
+        const grok = tweet.querySelector(GROK_BUTTON_SELECTOR);
+        if (grok) {
+            let current = grok;
+            for (let i = 0; i < 4 && current.parentElement && current !== tweet; i++) {
+                const parent = current.parentElement;
+                const siblingBtn = [...(parent.children || [])].find(child =>
+                    child !== current &&
+                    child.tagName === 'BUTTON' &&
+                    !child.closest(`.${BUTTON_CLASS}, .${MEDIA_BUTTON_CLASS}`)
+                );
+                if (siblingBtn) return siblingBtn;
+                current = parent;
+            }
+        }
+        return tweet.querySelector('button[aria-label="更多"], button[aria-label="More"]');
+    }
+
     function findActionRow(caret) {
         let current = caret;
-        const tweet = caret.closest('article[data-testid="tweet"]');
+        const tweet = caret.closest('article[data-testid="tweet"]') || caret.closest('article');
 
         for (let i = 0; i < 10; i++) {
             if (!current.parentElement || current === tweet) break;
@@ -2536,7 +2782,7 @@
             const children = [...parent.children];
 
             const moreChild = children.find(child => child === current || child.contains(caret));
-            const grokChild = children.find(child => child.matches('button[aria-label="Grok 操作"]') || child.querySelector('button[aria-label="Grok 操作"]'));
+            const grokChild = children.find(child => child.matches?.(GROK_BUTTON_SELECTOR) || child.querySelector?.(GROK_BUTTON_SELECTOR));
 
             if (moreChild && grokChild && moreChild !== grokChild) {
                 return { row: parent, more: moreChild };
@@ -2551,7 +2797,7 @@
     // 添加推文右上角展开按钮
     // ==========================================================
     function addButton(tweet) {
-        if (!tweet || !tweet.isConnected) return;
+        if (!tweet || !tweet.isConnected || tweet.parentElement?.closest?.('article')) return;
         addMediaButton(tweet);
         const existing = tweet.querySelector(`.${BUTTON_CLASS}`);
         const images = getImages(tweet);
@@ -2569,7 +2815,7 @@
             return;
         }
 
-        const caret = tweet.querySelector('button[data-testid="caret"]');
+        const caret = findMoreButton(tweet);
         if (!caret) return;
 
         const action = findActionRow(caret);
@@ -2609,12 +2855,14 @@
                     /grok|search|搜索/i.test(`${btn.dataset.testid || ''} ${btn.getAttribute('aria-label') || ''}`));
             if (rightButton) {
                 let target = rightButton;
-                while (target.parentElement && target.parentElement !== header) {
-                    const style = getComputedStyle(target.parentElement);
+                while (target && target !== header) {
+                    const parent = target.parentElement;
+                    if (!parent) break;
+                    const style = getComputedStyle(parent);
                     if (style.display.includes('flex') && !style.flexDirection.startsWith('column')) {
-                        return { parent: target.parentElement, before: target, color: getComputedStyle(rightButton).color };
+                        return { parent, before: target, color: getComputedStyle(rightButton).color };
                     }
-                    target = target.parentElement;
+                    target = parent;
                 }
             }
         }
@@ -2645,7 +2893,7 @@
                 return;
             }
             syncProfileDom(route);
-            const primary = document.querySelector('#react-root [data-testid="primaryColumn"]');
+            const primary = document.querySelector('#react-root [data-testid="primaryColumn"]') || document.querySelector('main');
             const anchor = findProfileButtonAnchor(primary);
             if (!anchor) return;
             const bucket = profileMediaStore.getBucket(route);
@@ -4814,8 +5062,8 @@
     // 扫描 Tweet
     // ==========================================================
     function queueTweets(root) {
-        if (root.matches?.('article[data-testid="tweet"]')) pendingTweets.add(root);
-        for (const tweet of root.querySelectorAll?.('article[data-testid="tweet"]') || []) {
+        if (root.matches?.(TWEET_SELECTOR)) pendingTweets.add(root);
+        for (const tweet of root.querySelectorAll?.(TWEET_SELECTOR) || []) {
             pendingTweets.add(tweet);
         }
         if (scanScheduled || !pendingTweets.size) return;
@@ -4870,7 +5118,7 @@
             for (const mutation of mutations) {
                 if (mutation.target.closest?.('#' + OVERLAY_ID + ', #' + PROFILE_BUTTON_ID + ', .' + BUTTON_CLASS + ', .' + MEDIA_BUTTON_CLASS)) continue;
                 profileChanged = true;
-                const tweet = mutation.target.closest?.('article[data-testid="tweet"]');
+                const tweet = mutation.target.closest?.(TWEET_SELECTOR);
                 if (tweet) queueTweets(tweet);
                 for (const node of mutation.addedNodes) {
                     if (node.nodeType !== 1 || node.matches('.' + BUTTON_CLASS + ', .' + MEDIA_BUTTON_CLASS + ', #' + OVERLAY_ID + ', #' + PROFILE_BUTTON_ID)) continue;
