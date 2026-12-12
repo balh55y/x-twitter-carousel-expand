@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../x-twitter-carousel-expand.user.js', impo
 const marker = '    // ==========================================================\n    // 初始化执行';
 assert.ok(source.includes(marker), 'Initialization marker missing');
 const testSource = source.slice(0, source.indexOf(marker)) +
-    'globalThis.api = { findMoreButton,findActionRow,getImages,normalizeImageUrl,safeMediaUrl,mediaFromTweetData,readTweetMedia,collectDomMedia,getPostMedia,getPostIdentity,mediaFilename,buildMediaZip,prepareMediaDownload,fetchTweetMedia,createImageCache,combineImages, planImageLayout, scaleImageLayout, getExportSizeError, selectedImageUrls, getStoredSettings, saveStoredSettings, copyToClipboard, yieldToMain };})();';
+    'globalThis.api = { buildCollageIdentity,collageFilename,findMoreButton,findActionRow,getImages,normalizeImageUrl,safeMediaUrl,mediaFromTweetData,readTweetMedia,collectDomMedia,getPostMedia,getPostIdentity,mediaFilename,buildMediaZip,prepareMediaDownload,fetchTweetMedia,createImageCache,combineImages, planImageLayout, scaleImageLayout, getExportSizeError, selectedImageUrls, getStoredSettings, saveStoredSettings, copyToClipboard, yieldToMain };})();';
 
 function harness({ failAt = -1, encodeFailure = false, deniedStorage = false, scheduler, dimensions = {}, drawFailure = false, encodedDimensions, encodedDecodeFailure = false } = {}) {
     const state = { closed: [], draws: [], canvas: null, requests: 0, urls: [], decoded: 0, active: 0, maxActive: 0 };
@@ -290,4 +290,40 @@ test('finds action row and images in new X article layout without data-testid at
         'https://pbs.twimg.com/media/NewLayoutA?format=jpg&name=orig',
         'https://pbs.twimg.com/media/NewLayoutB?format=png&name=orig'
     ]);
+});
+
+test('resolves outer tweet article when carousel images are wrapped in nested article[role="none"]',()=>{
+    const {api}=harness();
+    let outerArticle,innerCarousel;
+    innerCarousel={tagName:'ARTICLE',parentElement:null};
+    outerArticle={tagName:'ARTICLE',parentElement:null,querySelectorAll(){return [img1,img2];}};
+    innerCarousel.parentElement={closest(sel){return sel==='article'?outerArticle:null;}};
+    const img1={src:'https://pbs.twimg.com/media/CarouselA?format=jpg&name=large',closest(sel){if(sel==='article')return innerCarousel;return null;}};
+    const img2={src:'https://pbs.twimg.com/media/CarouselB?format=jpg&name=large',closest(sel){if(sel==='article')return innerCarousel;return null;}};
+    assert.deepEqual(Array.from(api.getImages(outerArticle)),[
+        'https://pbs.twimg.com/media/CarouselA?format=jpg&name=orig',
+        'https://pbs.twimg.com/media/CarouselB?format=jpg&name=orig'
+    ]);
+});
+
+test('collage filenames preserve author handle and post IDs for single-post, multi-post and fallback downloads',()=>{
+    const {api}=harness();
+    assert.equal(
+        api.collageFilename({userId:'xinzoruo',postId:'2131569614652105159'},'webp',1700000000000),
+        'xinzoruo-2131569614652105159-collage-1700000000000.webp'
+    );
+    assert.equal(
+        api.collageFilename(api.buildCollageIdentity([
+            {userId:'Nicht40490',postId:'111'},
+            {userId:'Nicht40490',postId:'222'}
+        ],'Nicht40490'),'jpg',12345),
+        'Nicht40490-111_222-collage-12345.jpg'
+    );
+    assert.equal(
+        api.collageFilename(api.buildCollageIdentity([
+            {postId:'111'},{postId:'222'},{postId:'333'},{postId:'444'}
+        ],'Nicht40490'),'png',12345),
+        'Nicht40490-111-plus3-collage-12345.png'
+    );
+    assert.equal(api.collageFilename({userId:'x',postId:'media'},'webp',999),'x_carousel_999.webp');
 });

@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../x-twitter-carousel-expand.user.js', impo
 const marker = '    // ==========================================================\n    // 初始化执行';
 assert.ok(source.includes(marker), 'Initialization marker missing');
 const testSource = source.slice(0, source.indexOf(marker)) +
-    'globalThis.api = { parseProfileMediaRoute, parseUserMediaRequestUrl, toPreviewImageUrl, extractPhotosFromTweetData, extractUserMediaPage, createProfileMediaStore, collectProfileDomPhotos, installProfileMediaObserver, profileMediaStore, prepareMediaDownload, bindClickAndDoubleClick, clearPendingTimers };})();';
+    'globalThis.api = { computeLightboxPan, readFiberPhotos, parseProfileMediaRoute, parseUserMediaRequestUrl, toPreviewImageUrl, extractPhotosFromTweetData, extractUserMediaPage, createProfileMediaStore, collectProfileDomPhotos, installProfileMediaObserver, profileMediaStore, prepareMediaDownload, bindClickAndDoubleClick, clearPendingTimers };})();';
 
 function harness({ href = 'https://x.com/torotoro_cos/media?filter=photo' } = {}) {
     const context = {
@@ -405,4 +405,61 @@ test('shift-click and keyboard click act immediately and clearPendingTimers canc
     assert.equal(timers.size, 0);
     await new Promise(resolve => setTimeout(resolve, 55));
     assert.equal(singles, 2);
+});
+
+test('collectProfileDomPhotos includes new X media grid role="link" cards and skips quoted role="link" cards', () => {
+    const { api } = harness();
+    const gridCard = (postId) => ({
+        getAttribute: name => (name === 'data-href' ? `/Nicht40490/status/${postId}` : null),
+        closest: () => null
+    });
+    const quotedCard = {
+        getAttribute: () => '/other/status/999',
+        closest: sel => (sel === 'article' ? {} : null)
+    };
+    const makeLink = (href, roleLink, imgSrc, fiberProps) => ({
+        getAttribute: name => (name === 'href' ? href : ''),
+        closest: sel => (sel === 'div[role="link"][tabindex="0"]' ? roleLink : null),
+        querySelector: () => (imgSrc ? { src: imgSrc } : null),
+        __reactFiber$test: fiberProps ? { memoizedProps: fiberProps, return: null } : undefined
+    });
+    const root = {
+        querySelectorAll: () => [
+            makeLink('/Nicht40490/status/111/photo/1', gridCard('111'), 'https://pbs.twimg.com/media/P1?format=jpg&name=medium', {
+                link: { href: '/Nicht40490/status/111/photo/1' },
+                media: { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/P1.jpg', original_info: { width: 3112, height: 2110 } }
+            }),
+            makeLink('/Nicht40490/status/111/photo/2', gridCard('111'), 'https://pbs.twimg.com/media/P2?format=jpg&name=medium', {
+                link: { href: '/Nicht40490/status/111/photo/2' },
+                media: { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/P2.jpg', original_info: { width: 1200, height: 1800 } }
+            }),
+            makeLink('/other/status/999/photo/1', quotedCard, 'https://pbs.twimg.com/media/Quoted?format=jpg&name=medium', null)
+        ]
+    };
+    const photos = api.collectProfileDomPhotos(root, 'Nicht40490');
+    assert.deepEqual(Array.from(photos, p => [p.postId, p.photoIndex, p.width, p.height, p.url]), [
+        ['111', 1, 3112, 2110, 'https://pbs.twimg.com/media/P1?format=jpg&name=orig'],
+        ['111', 2, 1200, 1800, 'https://pbs.twimg.com/media/P2?format=jpg&name=orig']
+    ]);
+});
+
+test('computeLightboxPan centers cursor focus and reaches full edges within margin', () => {
+    const { api } = harness();
+    const rect = { left: 100, top: 50, width: 1000, height: 800 };
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(api.computeLightboxPan(600, 450, rect, 1200, 1600))),
+        { scrollLeft: 600, scrollTop: 800 }
+    );
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(api.computeLightboxPan(180, 114, rect, 1200, 1600))),
+        { scrollLeft: 0, scrollTop: 0 }
+    );
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(api.computeLightboxPan(1020, 786, rect, 1200, 1600))),
+        { scrollLeft: 1200, scrollTop: 1600 }
+    );
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(api.computeLightboxPan(350, 250, rect, 0, 1000))),
+        { scrollLeft: 0, scrollTop: 202 }
+    );
 });

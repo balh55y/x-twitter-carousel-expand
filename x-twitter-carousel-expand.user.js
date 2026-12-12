@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X / Twitter 轮播图展开 (画质与体积优化版)
 // @namespace    https://github.com/balh55y/x-twitter-carousel-expand
-// @version      6.8.3
+// @version      6.8.4
 // @description  展开、选择和排版 X 帖子及博主照片页图片；支持懒加载、拼图复制、原图和视频下载，多文件打包 ZIP
 // @author       ChatGPT & DeepSeek
 // @match        https://x.com/*
@@ -42,7 +42,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '6.8.3';
+    const VERSION = '6.8.4';
 
     const EXPORT_LIMITS = {
         MAX_PIXELS: 64000000,
@@ -51,7 +51,7 @@
     };
     const SCALE_MODES = ['1', 'auto', '0.75', '0.5', '0.25', 'max-w-3840', 'max-w-2560', 'max-1440', 'max-1080'];
 
-    const TWEET_SELECTOR = 'article[data-testid="tweet"], main article';
+    const TWEET_SELECTOR = 'article[data-testid="tweet"], main article:not(article article)';
     const GROK_BUTTON_SELECTOR = 'button[aria-label="Grok 操作"], button:has(svg[data-icon="icon-logo-grok"])';
     const BUTTON_CLASS = '__x_carousel_expand_v6__';
     const MEDIA_BUTTON_CLASS = '__x_media_download_v6__';
@@ -442,7 +442,7 @@
         new MutationObserver(mutations => {
             for (const mutation of mutations) {
                 const target = mutation.target;
-                if (target.closest?.(`article[data-testid="tweet"], main article, #${OVERLAY_ID}, #${PROFILE_BUTTON_ID}, form[role="search"]`)) continue;
+                if (target.closest?.(`article[data-testid="tweet"], main article:not(article article), #${OVERLAY_ID}, #${PROFILE_BUTTON_ID}, form[role="search"]`)) continue;
                 if (target === header?.parentElement ||
                     [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
                         node.nodeType === 1 && (node.matches(layoutSelector) || node.querySelector(layoutSelector)))) {
@@ -2183,6 +2183,26 @@
                     const photos = extractPhotosFromTweetData(candidate, postId);
                     if (photos.length) return photos;
                 }
+                if (props?.media?.type === 'photo') {
+                    const linkHref = String(props?.link?.href || element.getAttribute?.('href') || '');
+                    const match = linkHref.match(/\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,21})\/photo\/(\d+)/i);
+                    if (!match || match[2] === postId) {
+                        const url = normalizeImageUrl(props.media.media_url_https || props.media.media_url);
+                        if (url) {
+                            const width = Number(props.media.original_info?.width);
+                            const height = Number(props.media.original_info?.height);
+                            return [{
+                                url,
+                                previewUrl: toPreviewImageUrl(url),
+                                postId,
+                                userId: match?.[1] || '',
+                                photoIndex: match ? Number.parseInt(match[3], 10) || 1 : 1,
+                                width: Number.isFinite(width) && width > 0 ? Math.round(width) : 0,
+                                height: Number.isFinite(height) && height > 0 ? Math.round(height) : 0
+                            }];
+                        }
+                    }
+                }
             }
         } catch { /* Sandboxed hosts can deny page React properties. */ }
         return [];
@@ -2230,15 +2250,20 @@
         const seenUrls = new Set();
         const resolvedPosts = new Set();
         for (const link of links) {
-            if (link.closest?.('[data-testid="card.wrapper"], [data-testid="videoPlayer"], div[role="link"][tabindex="0"]')) continue;
+            if (link.closest?.('[data-testid="card.wrapper"], [data-testid="videoPlayer"]')) continue;
             const href = link.getAttribute?.('href') || link.href || '';
             const match = href.match(/\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,21})\/photo\/(\d+)/i);
             if (!match) continue;
             const [, postHandle, postId, indexText] = match;
+            const roleLink = link.closest?.('div[role="link"][tabindex="0"]');
+            if (roleLink) {
+                const roleHref = roleLink.getAttribute?.('data-href') || roleLink.dataset?.href || '';
+                if (roleLink.closest?.('article') || !roleHref.includes(`/status/${postId}`)) continue;
+            }
             if (!resolvedPosts.has(postId)) {
                 const fiberPhotos = fiberReader ? fiberReader(link, postId) : [];
                 if (fiberPhotos.length) {
-                    resolvedPosts.add(postId);
+                    if (fiberPhotos.length > 1) resolvedPosts.add(postId);
                     for (const photo of fiberPhotos) {
                         if (seenUrls.has(photo.url)) continue;
                         seenUrls.add(photo.url);
@@ -2366,9 +2391,20 @@
         }
     }
 
+    function findOwnerTweet(element) {
+        const legacy = element?.closest?.('article[data-testid="tweet"]');
+        if (legacy) return legacy;
+        let node = element?.closest?.('article') || null;
+        while (node?.parentElement?.closest) {
+            const parent = node.parentElement.closest('article');
+            if (!parent) break;
+            node = parent;
+        }
+        return node;
+    }
+
     function isPostMedia(element, tweet) {
-        const owner = element.closest('article[data-testid="tweet"]') || element.closest('article');
-        return owner === tweet &&
+        return findOwnerTweet(element) === tweet &&
             !element.closest('div[role="link"][tabindex="0"], [data-testid="card.wrapper"]');
     }
 
@@ -2639,7 +2675,7 @@
         if (!hasMedia) { existing?.remove(); return; }
         if (existing) return;
         const caret = findMoreButton(tweet);
-        const action = caret && findActionRow(caret);
+        const action = caret && (findActionRow(caret) || findFallbackActionRow(caret));
         const group = tweet.querySelector('[role="group"]');
         const parent = action?.row || group;
         if (!parent) return;
@@ -2772,9 +2808,21 @@
         return tweet.querySelector('button[aria-label="更多"], button[aria-label="More"]');
     }
 
+    function findFallbackActionRow(caret) {
+        const parent = caret?.parentElement;
+        if (!parent || typeof getComputedStyle !== 'function') return null;
+        try {
+            const style = getComputedStyle(parent);
+            if (style.display.includes('flex') && !style.flexDirection.startsWith('column')) {
+                return { row: parent, more: caret };
+            }
+        } catch { /* Ignore non-element nodes. */ }
+        return null;
+    }
+
     function findActionRow(caret) {
         let current = caret;
-        const tweet = caret.closest('article[data-testid="tweet"]') || caret.closest('article');
+        const tweet = findOwnerTweet(caret);
 
         for (let i = 0; i < 10; i++) {
             if (!current.parentElement || current === tweet) break;
@@ -2818,7 +2866,7 @@
         const caret = findMoreButton(tweet);
         if (!caret) return;
 
-        const action = findActionRow(caret);
+        const action = findActionRow(caret) || findFallbackActionRow(caret);
         if (!action) return;
 
         const wrapper = document.createElement('div');
@@ -2852,7 +2900,8 @@
             const rightButton = [...header.querySelectorAll('button')]
                 .find(btn => !btn.closest(`#${PROFILE_BUTTON_ID}`) &&
                     btn.dataset.testid !== 'app-bar-back' &&
-                    /grok|search|搜索/i.test(`${btn.dataset.testid || ''} ${btn.getAttribute('aria-label') || ''}`));
+                    (Boolean(btn.querySelector('svg[data-icon="icon-logo-grok"], svg[data-icon="icon-search"]')) ||
+                        /grok|search|搜索/i.test(`${btn.dataset.testid || ''} ${btn.getAttribute('aria-label') || ''}`)));
             if (rightButton) {
                 let target = rightButton;
                 while (target && target !== header) {
@@ -2870,9 +2919,9 @@
         if (userActions?.parentElement) {
             return { parent: userActions.parentElement, before: userActions, color: getComputedStyle(userActions).color };
         }
-        const back = header?.querySelector('button[data-testid="app-bar-back"]');
+        const back = header?.querySelector('button[data-testid="app-bar-back"], button:has(svg[data-icon="icon-arrow-left"])');
         let bar = back?.parentElement;
-        while (bar && bar !== header) {
+        while (bar && bar !== header?.parentElement) {
             const style = getComputedStyle(bar);
             if (style.display.includes('flex') && !style.flexDirection.startsWith('column') && bar.children.length >= 2) {
                 return { parent: bar, before: null, color: getComputedStyle(back).color };
@@ -3480,7 +3529,30 @@
     // ==========================================================
     // 下载操作处理
     // ==========================================================
-    async function handleDownload(urls, downloadBtn, statusEl, getOptions, imageCache) {
+    function buildCollageIdentity(items, fallbackUserId = '') {
+        const list = Array.isArray(items) ? items : [];
+        const postIds = [...new Set(list.map(item => String(item?.postId || '').trim()).filter(id => /^\d{1,21}$/.test(id)))];
+        const userId = String(list.find(item => item?.userId)?.userId || fallbackUserId || '').trim();
+        let postId = 'media';
+        if (postIds.length === 1) postId = postIds[0];
+        else if (postIds.length === 2) postId = `${postIds[0]}_${postIds[1]}`;
+        else if (postIds.length > 2) postId = `${postIds[0]}-plus${postIds.length - 1}`;
+        return { userId: userId || 'x', postId };
+    }
+
+    function collageFilename(identity, ext, now = Date.now()) {
+        const userId = String(identity?.userId || '').trim();
+        const postId = String(identity?.postId || '').trim();
+        if ((!userId && !postId) || (userId === 'x' && postId === 'media')) {
+            return `x_carousel_${now}.${ext}`;
+        }
+        const basename = `${userId || 'x'}-${postId || 'media'}`
+            .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+            .slice(0, 140);
+        return `${basename}-collage-${now}.${ext}`;
+    }
+
+    async function handleDownload(urls, downloadBtn, statusEl, getOptions, imageCache, identity = null) {
         if (downloadBtn.disabled || statusEl._exporting || !urls.length) return;
         setExportBusy(statusEl, true);
 
@@ -3495,7 +3567,8 @@
             if (!statusEl.isConnected) return;
 
             const ext = result.format === 'image/jpeg' ? 'jpg' : result.format === 'image/webp' ? 'webp' : 'png';
-            const filename = `x_carousel_${Date.now()}.${ext}`;
+            const resolvedIdentity = typeof identity === 'function' ? identity() : identity;
+            const filename = collageFilename(resolvedIdentity, ext);
 
             downloadBlob(result.blob, filename);
 
@@ -3558,6 +3631,20 @@
             cancelTimer();
             onDoubleClick(event);
         });
+    }
+
+    function computeLightboxPan(clientX, clientY, rect, maxScrollX, maxScrollY, edgeRatio = 0.08) {
+        const mapAxis = (pos, start, size, maxScroll) => {
+            if (!(maxScroll > 0) || !(size > 0)) return 0;
+            const raw = (pos - start) / size;
+            const span = Math.max(0.01, 1 - edgeRatio * 2);
+            const normalized = Math.min(1, Math.max(0, (raw - edgeRatio) / span));
+            return Math.round(normalized * maxScroll);
+        };
+        return {
+            scrollLeft: mapAxis(clientX, rect.left, rect.width, maxScrollX),
+            scrollTop: mapAxis(clientY, rect.top, rect.height, maxScrollY)
+        };
     }
 
     function createImageLightbox(overlay, { onToggleSelect } = {}) {
@@ -3644,7 +3731,24 @@
         function setZoomed(next) {
             zoomed = Boolean(next);
             body.dataset.zoomed = String(zoomed);
-            img.title = zoomed ? '点击适应窗口' : '点击查看原尺寸';
+            img.title = zoomed ? '移动鼠标聚焦原图，点击适应窗口' : '点击查看原尺寸';
+        }
+
+        function panToClientPoint(clientX, clientY) {
+            if (!zoomed || disposed || root.hidden) return;
+            if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+            const maxScrollX = Math.max(0, body.scrollWidth - body.clientWidth);
+            const maxScrollY = Math.max(0, body.scrollHeight - body.clientHeight);
+            if (!maxScrollX && !maxScrollY) return;
+            const { scrollLeft, scrollTop } = computeLightboxPan(
+                clientX,
+                clientY,
+                body.getBoundingClientRect(),
+                maxScrollX,
+                maxScrollY
+            );
+            body.scrollLeft = scrollLeft;
+            body.scrollTop = scrollTop;
         }
 
         function formatCaption(item, width, height, note = '') {
@@ -3652,7 +3756,7 @@
                 items.length > 1 ? `${currentIndex + 1} / ${items.length}` : '',
                 item.label || '',
                 width > 0 && height > 0 ? `${width}×${height}` : '',
-                zoomed ? '原尺寸' : '适应窗口',
+                zoomed ? '原尺寸（移动鼠标查看）' : '适应窗口',
                 note
             ].filter(Boolean);
             return parts.join(' · ');
@@ -3812,9 +3916,19 @@
             const item = currentItem();
             if (!item) return;
             setZoomed(!zoomed);
+            if (zoomed) panToClientPoint(event.clientX, event.clientY);
+            else {
+                body.scrollTop = 0;
+                body.scrollLeft = 0;
+            }
             const width = img.naturalWidth || item.width || 0;
             const height = img.naturalHeight || item.height || 0;
             caption.textContent = formatCaption(item, width, height);
+        });
+        body.addEventListener('pointermove', event => {
+            if (!zoomed || (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen')) return;
+            if (event.target === prevBtn || event.target === nextBtn) return;
+            panToClientPoint(event.clientX, event.clientY);
         });
         body.addEventListener('click', event => {
             if (event.target === body) close();
@@ -4247,7 +4361,7 @@
             render();
         });
         copyButton.addEventListener('click', () => handleCopy(selectedImageUrls(images, selected), copyButton, status, getCurrentOptions, imageCache));
-        downloadButton.addEventListener('click', () => handleDownload(selectedImageUrls(images, selected), downloadButton, status, getCurrentOptions, imageCache));
+        downloadButton.addEventListener('click', () => handleDownload(selectedImageUrls(images, selected), downloadButton, status, getCurrentOptions, imageCache, () => getPostIdentity(tweet)));
         originalsButton.addEventListener('click', () => handleOriginalDownload(selectedImageUrls(images, selected), originalsButton, status, imageCache, getPostIdentity(tweet)));
         closeButton.addEventListener('click', closeViewer);
         overlay.addEventListener('click', event => event.stopPropagation());
@@ -5008,7 +5122,10 @@
             renderStatusAndCollage();
         });
         copyButton.addEventListener('click', () => handleCopy(getSelectedItems().map(item => item.url), copyButton, status, getCurrentOptions, exportCache));
-        downloadButton.addEventListener('click', () => handleDownload(getSelectedItems().map(item => item.url), downloadButton, status, getCurrentOptions, exportCache));
+        downloadButton.addEventListener('click', () => {
+            const items = getSelectedItems();
+            return handleDownload(items.map(item => item.url), downloadButton, status, getCurrentOptions, exportCache, () => buildCollageIdentity(items, route.handle));
+        });
         originalsButton.addEventListener('click', () => handleOriginalDownload(
             getSelectedItems(),
             originalsButton,
